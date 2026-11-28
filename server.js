@@ -4,6 +4,9 @@ const http = require("http");
 const PORT = Number(process.env.PORT) || 8787;
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const NAMES = ["林", "周", "安", "候補"];
+const GRACE_MS = 30000;
+const HEARTBEAT_MS = 35000;
+const startedAt = Date.now();
 const rooms = new Map();
 
 function encodeFrame(opcode, payload) {
@@ -38,7 +41,7 @@ function rosterOf(room) {
     slot: member.slot,
     clientId: member.id,
     name: NAMES[member.slot] || "候補",
-    connected: true,
+    connected: member.online === true,
     ready: member.ready,
     host: member.id === room.hostClientId,
   }));
@@ -46,9 +49,33 @@ function rosterOf(room) {
 
 function broadcast(room, value, exceptId) {
   for (const member of room.members) {
+    if (!member.online) continue;
     if (exceptId && member.id === exceptId) continue;
     send(member.socket, value);
   }
+}
+
+function cleanToken(value) {
+  const text = String(value || "");
+  return /^[A-Za-z0-9_-]{8,80}$/.test(text) ? text : "";
+}
+
+function nextOnlineHost(room) {
+  return room.members.filter((member) => member.online).sort((a, b) => a.slot - b.slot)[0] || null;
+}
+
+function migrateHost(room, fromId) {
+  if (room.hostClientId !== fromId) return;
+  const next = nextOnlineHost(room);
+  if (!next) return;
+  room.hostClientId = next.id;
+  broadcast(room, {
+    type: "HOST_CHANGED",
+    roomCode: room.code,
+    hostClientId: room.hostClientId,
+    clientId: fromId,
+    roster: rosterOf(room),
+  });
 }
 
 function freshCode() {
@@ -75,14 +102,8 @@ function fail(client, message) {
   reply(client, { type: "ERROR", message });
 }
 
-function removeMember(client) {
-  const room = client.room;
-  const member = client.member;
-  if (!room || !member || client.gone) return;
-  client.gone = true;
-  client.room = null;
-  client.member = null;
-  const wasHost = room.hostClientId === member.id;
+function dropMember(room, member) {
+  if (!room.members.includes(member)) return;
   const slot = member.slot;
   const clientId = member.id;
   room.members = room.members.filter((item) => item !== member);
@@ -90,18 +111,7 @@ function removeMember(client) {
     rooms.delete(room.code);
     return;
   }
-  if (wasHost) {
-    room.members.sort((a, b) => a.slot - b.slot);
-    room.hostClientId = room.members[0].id;
-    broadcast(room, {
-      type: "HOST_CHANGED",
-      roomCode: room.code,
-      hostClientId: room.hostClientId,
-      clientId,
-      slot,
-      roster: rosterOf(room),
-    });
-  }
+  migrateHost(room, clientId);
   broadcast(room, {
     type: "PLAYER_LEFT",
     roomCode: room.code,
@@ -112,7 +122,46 @@ function removeMember(client) {
   });
 }
 
-function onCreate(client) {
+function parkMember(client, intentional) {
+  const room = client.room;
+  const member = client.member;
+  if (!room || !member || client.gone) return;
+  client.room = null;
+  client.member = null;
+  if (intentional || client.intentional) {
+    client.gone = true;
+    dropMember(room, member);
+    return;
+  }
+  if (!member.online && member.disconnectedAt) return;
+  member.online = false;
+  member.disconnectedAt = Date.now();
+  member.socket = null;
+  migrateHost(room, member.id);
+  broadcast(room, {
+    type: "ROSTER",
+    roomCode: room.code,
+    hostClientId: room.hostClientId,
+    roster: rosterOf(room),
+  });
+}
+
+function sweepRooms() {
+  const now = Date.now();
+  for (const room of Array.from(rooms.values())) {
+    for (const member of room.members.slice()) {
+      const quiet = member.online && member.lastSeen && now - member.lastSeen > HEARTBEAT_MS;
+      const expired = !member.online && member.disconnectedAt && now - member.disconnectedAt > GRACE_MS;
+      if (quiet) {
+        if (member.socket && !member.socket.destroyed) member.socket.destroy();
+        continue;
+      }
+      if (expired) dropMember(room, member);
+    }
+  }
+}
+
+function onCreate(client, message) {
   if (client.room) {
     fail(client, "已在房間內");
     return;
@@ -122,7 +171,16 @@ function onCreate(client) {
     fail(client, "目前開不了新房間");
     return;
   }
-  const member = { id: client.id, socket: client.socket, slot: 0, ready: false };
+  const member = {
+    id: client.id,
+    socket: client.socket,
+    slot: 0,
+    ready: false,
+    token: cleanToken(message.playerSessionToken) || client.id,
+    online: true,
+    disconnectedAt: 0,
+    lastSeen: Date.now(),
+  };
   const room = { code, hostClientId: client.id, started: false, actionSeq: 0, members: [member] };
   rooms.set(code, room);
   client.room = room;
@@ -162,7 +220,16 @@ function onJoin(client, message) {
     fail(client, "房間已滿");
     return;
   }
-  const member = { id: client.id, socket: client.socket, slot, ready: false };
+  const member = {
+    id: client.id,
+    socket: client.socket,
+    slot,
+    ready: false,
+    token: cleanToken(message.playerSessionToken) || client.id,
+    online: true,
+    disconnectedAt: 0,
+    lastSeen: Date.now(),
+  };
   room.members.push(member);
   client.room = room;
   client.member = member;
@@ -207,15 +274,16 @@ function onStart(client) {
     fail(client, "尚未加入房間");
     return;
   }
-  if (room.hostClientId !== client.id) {
+  if (room.hostClientId !== client.id || !client.member.online) {
     fail(client, "只有房主可以開始");
     return;
   }
-  if (room.members.length < 2) {
+  const online = room.members.filter((member) => member.online);
+  if (online.length < 2) {
     fail(client, "至少需要 2 人");
     return;
   }
-  if (room.members.some((member) => !member.ready)) {
+  if (online.some((member) => !member.ready)) {
     fail(client, "還有人未準備");
     return;
   }
@@ -285,6 +353,52 @@ function onFullSync(client) {
   });
 }
 
+function onRejoin(client, message) {
+  if (client.room) {
+    fail(client, "已在房間內");
+    return;
+  }
+  const code = String(message.roomCode || "");
+  const token = cleanToken(message.playerSessionToken);
+  const room = rooms.get(code);
+  if (!room) {
+    fail(client, "房號不存在");
+    return;
+  }
+  const member = room.members.find((item) => item.token === token);
+  if (!member) {
+    fail(client, "原座位已逾時釋出");
+    return;
+  }
+  if (member.online) {
+    fail(client, "這個座位仍在線上");
+    return;
+  }
+  client.id = member.id;
+  client.room = room;
+  client.member = member;
+  member.socket = client.socket;
+  member.online = true;
+  member.disconnectedAt = 0;
+  member.lastSeen = Date.now();
+  reply(client, {
+    type: "REJOINED",
+    roomCode: code,
+    clientId: member.id,
+    hostClientId: room.hostClientId,
+    slot: member.slot,
+    host: room.hostClientId === member.id,
+    started: room.started,
+    roster: rosterOf(room),
+  });
+  broadcast(room, {
+    type: "ROSTER",
+    roomCode: code,
+    hostClientId: room.hostClientId,
+    roster: rosterOf(room),
+  }, member.id);
+}
+
 function onText(client, text) {
   let message;
   try {
@@ -293,15 +407,18 @@ function onText(client, text) {
     fail(client, "封包不是 JSON");
     return;
   }
+  if (client.member) client.member.lastSeen = Date.now();
   const type = message && message.type;
-  if (type === "CREATE_ROOM") onCreate(client);
+  if (type === "CREATE_ROOM") onCreate(client, message);
   else if (type === "JOIN_ROOM") onJoin(client, message);
+  else if (type === "REJOIN_ROOM") onRejoin(client, message);
+  else if (type === "PING") reply(client, { type: "PONG", clientId: client.id });
   else if (type === "PLAYER_READY") onReady(client, message);
   else if (type === "START_MATCH") onStart(client);
   else if (type === "STATE_SNAPSHOT") onSnapshot(client, message);
   else if (type === "ACTION_REQUEST") onAction(client, message);
   else if (type === "REQUEST_FULL_SYNC") onFullSync(client);
-  else if (type === "PLAYER_LEFT") removeMember(client);
+  else if (type === "PLAYER_LEFT") parkMember(client, true);
   else fail(client, "未知封包");
 }
 
@@ -340,7 +457,7 @@ function consume(buffer, client) {
     }
     rest = rest.subarray(offset + maskLength + length);
     if (opcode === 0x8) {
-      removeMember(client);
+      parkMember(client, client.intentional === true);
       client.socket.destroy();
       return Buffer.alloc(0);
     }
@@ -354,6 +471,14 @@ function consume(buffer, client) {
 }
 
 const server = http.createServer((request, response) => {
+  const path = String(request.url || "/").split("?")[0];
+  response.setHeader("Access-Control-Allow-Origin", "*");
+  response.setHeader("Cache-Control", "no-store");
+  if (path === "/health") {
+    response.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+    response.end(JSON.stringify({ ok: true, uptime: Math.round((Date.now() - startedAt) / 1000) }));
+    return;
+  }
   response.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
   response.end("storm-depot relay");
 });
@@ -383,9 +508,11 @@ server.on("upgrade", (request, socket) => {
     buffer = Buffer.concat([buffer, chunk]);
     buffer = consume(buffer, client);
   });
-  socket.on("close", () => removeMember(client));
-  socket.on("error", () => removeMember(client));
+  socket.on("close", () => parkMember(client, client.intentional === true));
+  socket.on("error", () => parkMember(client, client.intentional === true));
 });
+
+setInterval(sweepRooms, 1000);
 
 const HOST = process.env.HOST || "0.0.0.0";
 server.listen(PORT, HOST, () => {
