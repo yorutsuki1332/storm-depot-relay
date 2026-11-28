@@ -1,0 +1,11 @@
+{
+  "name": "storm-depot-relay",
+  "private": true,
+  "version": "0.7.1",
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "start": "node server.js"
+  }
+}
