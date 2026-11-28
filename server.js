@@ -418,8 +418,29 @@ function onText(client, text) {
   else if (type === "STATE_SNAPSHOT") onSnapshot(client, message);
   else if (type === "ACTION_REQUEST") onAction(client, message);
   else if (type === "REQUEST_FULL_SYNC") onFullSync(client);
+  else if (type === "CHAT_MESSAGE") onChat(client, message);
   else if (type === "PLAYER_LEFT") parkMember(client, true);
   else fail(client, "未知封包");
+}
+
+function onChat(client, message) {
+  const room = client.room;
+  const member = client.member;
+  if (!room || !member || !member.online) {
+    fail(client, "不在房間內");
+    return;
+  }
+  const text = Array.from(String(message.text || "").replace(/\s+/g, " ").replace(/[\u0000-\u001f]/g, "").trim()).slice(0, 80).join("");
+  if (!text) return;
+  broadcast(room, {
+    type: "CHAT_MESSAGE",
+    roomCode: room.code,
+    clientId: member.id,
+    slot: member.slot,
+    senderRoleName: NAMES[member.slot] || "候補",
+    text,
+    timestamp: Date.now(),
+  });
 }
 
 function consume(buffer, client) {
